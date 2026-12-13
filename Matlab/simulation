@@ -1,0 +1,394 @@
+%% hw3_roll_sim_moon.m
+% Single-axis reaction-wheel roll testbed, MOON gravity variant, with a
+% 3D lunar environment (craters, ridges, starfield shell, Earth) and an
+% orbiting camera. Physics identical to hw3_roll_sim.m except P.g = 1.62 m/s^2.
+% The hardware is built for Earth. This is a what-if only.
+% PLACEHOLDER values must be measured. Nothing here is validated on hardware.
+clear; clc; close all;
+
+%% ---------------- parameters (SI) ----------------
+P.g        = 1.62;               % m/s^2     MOON surface gravity (Earth: 9.81)
+P.m        = 0.30;               % kg        PLACEHOLDER cube mass, cube only
+P.h        = 0.002;              % m         PLACEHOLDER COM height above axle (+ = above)
+P.Ip       = 1.2e-3;             % kg m^2    PLACEHOLDER body inertia about axle, excl. wheel
+P.Iw       = 1.5e-4;             % kg m^2    PLACEHOLDER wheel inertia about spin axis
+P.tauStall = 0.10;               % N m       PLACEHOLDER stepper torque at stall
+P.wNoLoad  = 600*2*pi/60;        % rad/s     speed where motor torque reaches zero
+P.wMax     = 600*2*pi/60;        % rad/s     firmware speed clamp
+P.aMax     = 600;                % rad/s^2   firmware A_MAX
+P.iMax     = 0.5;                % rad*s     firmware integral clamp
+P.bleed    = 0.0;                % 1/s       firmware uses 0.15; 0 = no artificial drag
+P.fallDeg  = 55;                 % deg       firmware fall cutoff
+P.Kp = 720;  P.Ki = 0;  P.Kd = 190;   % from hw3_roll_nano.ino
+
+% timing: controller at 200 Hz (as firmware), plant integrated with RK4 at 1 ms
+Ts   = 0.005;
+dt   = 0.001;
+nSub = round(Ts/dt);
+Tend = 12.0;                     % s
+noiseAngDeg  = 0.0;              % sensor noise std, deg     (try 0.05)
+noiseRateDps = 0.0;              % sensor noise std, deg/s   (try 0.5)
+
+% scenario: 5 deg step 1-4 s, back to 0 at 4 s, push at 8 s
+refFcn   = @(tt) deg2rad(5) * double(tt >= 1 & tt < 4);
+tPush    = 8.0;
+pushRate = deg2rad(30);          % rad/s kick added to body rate at tPush
+tStepOn  = 1.0;  tStepOff = 4.0;
+
+%% ---------------- linear sanity check ----------------
+r     = P.Iw/P.Ip;               % wheel/body inertia ratio
+G     = P.m*P.g*P.h/P.Ip;        % open-loop instability, 1/s^2
+KpMin = G/r;                     % = m*g*h/Iw, rad/s^2 per rad
+wn2   = r*P.Kp - G;
+if wn2 > 0
+    wn   = sqrt(wn2);
+    zeta = r*P.Kd/(2*wn);
+    fprintf('Kp_min = %.1f | Kp = %.1f | wn = %.2f rad/s | zeta = %.2f\n', KpMin, P.Kp, wn, zeta);
+else
+    fprintf('Kp_min = %.1f | Kp = %.1f | UNSTABLE: Kp below minimum, cube will fall\n', KpMin, P.Kp);
+end
+if P.Kp*r > G
+    thHold = P.Kp*r/(P.Kp*r - G) * rad2deg(refFcn(tStepOff - 0.5));  % analytic hold, deg
+else
+    thHold = NaN;
+end
+
+%% ---------------- simulation ----------------
+N    = round(Tend/dt);
+t    = (0:N)'*dt;
+X    = zeros(N+1, 4);            % [theta (rad), theta_dot (rad/s), omega (rad/s), psi (rad)]
+x    = [0; 0; 0; 0];
+enabled = true;  fallen = false;  tFall = NaN;
+integ = 0;  aCmd = 0;
+logA  = zeros(N+1, 1);
+
+for k = 1:N
+    tk = t(k);
+    X(k,:) = x.';
+
+    if mod(k-1, nSub) == 0       % controller tick, every Ts
+        thM   = x(1) + deg2rad(noiseAngDeg)*randn;
+        rateM = x(2) + deg2rad(noiseRateDps)*randn;
+
+        % fall cutoff, as in firmware
+        if enabled && abs(rad2deg(x(1))) > P.fallDeg
+            enabled = false;  fallen = true;  tFall = tk;
+        end
+
+        % PID, same law as firmware: a = -(Kp*e - Kd*rate + Ki*integ)
+        e = refFcn(tk) - thM;
+        if enabled
+            aRaw = -(P.Kp*e - P.Kd*rateM + P.Ki*integ);
+            aLim = accelLimit(x(3), P);
+            aCmd = min(max(aRaw, -aLim), aLim);
+            if abs(aRaw) <= aLim                       % anti-windup
+                integ = min(max(integ + e*Ts, -P.iMax), P.iMax);
+            end
+        else
+            aCmd = 0;
+        end
+    end
+    logA(k) = aCmd;
+
+    % push disturbance: angular kick to body rate
+    if abs(tk - tPush) < dt/2
+        x(2) = x(2) + pushRate;
+    end
+
+    % plant: RK4 with controller output held (zero-order hold)
+    k1 = plant(x,           aCmd, enabled, P);
+    k2 = plant(x + dt/2*k1, aCmd, enabled, P);
+    k3 = plant(x + dt/2*k2, aCmd, enabled, P);
+    k4 = plant(x + dt*k3,   aCmd, enabled, P);
+    x  = x + dt/6*(k1 + 2*k2 + 2*k3 + k4);
+end
+X(N+1,:)  = x.';
+logA(N+1) = aCmd;
+
+%% ---------------- results ----------------
+thDeg  = rad2deg(X(:,1));
+wRpm   = X(:,3)*60/(2*pi);
+refDeg = rad2deg(refFcn(t));
+
+m1 = stepMetrics(t, thDeg, tStepOn, tStepOff, 5.0);
+fprintf('Step 0->5 deg: overshoot = %.1f %% | settling (2%%) = %.2f s | SSE (last 40%%) = %.2f deg\n', ...
+        m1.overshoot_pct, m1.settling_s, m1.sse_deg);
+
+if ~isnan(thHold)
+    kWin    = t >= tStepOn & t < tStepOff;
+    ovsHold = max(0, (max(thDeg(kWin)) - thHold) / thHold) * 100;
+    fprintf('Predicted hold = %.2f deg (SSE vs 5 deg = %.2f deg) | peak above hold = %.2f %%\n', ...
+            thHold, thHold - 5, ovsHold);
+end
+
+fprintf('Wheel peak = %.0f rpm (cap %.0f rpm)\n', max(abs(wRpm)), P.wMax*60/(2*pi));
+fprintf('Wheel at push time = %.1f rpm\n', interp1(t, wRpm, tPush));
+
+% push recovery, relative to the 0 deg target held at the push
+kP   = t >= tPush;
+tP   = t(kP) - tPush;
+yP   = thDeg(kP);
+[pk, ip] = max(abs(yP));
+outside  = find(abs(yP) > 0.5, 1, 'last');     % 0.5 deg band
+if isempty(outside)
+    tRec = 0;
+elseif outside == numel(yP)
+    tRec = NaN;
+else
+    tRec = tP(outside + 1);
+end
+fprintf('Push: peak deviation = %.2f deg at %.2f s | recovery to 0.5 deg band = %.2f s\n', ...
+        pk, tP(ip), tRec);
+fprintf('Max accel command = %.1f rad/s^2 (firmware cap %.0f)\n', max(abs(logA)), P.aMax);
+if fallen
+    fprintf('FALL cutoff at t = %.2f s\n', tFall);
+end
+
+figure('Name', 'HW-3 time response (Moon g)', 'Color', 'w');
+subplot(3,1,1); hold on; grid on
+plot(t, refDeg, 'k--', t, thDeg, 'b', 'LineWidth', 1.2);
+ylabel('angle [deg]'); legend('target', 'cube', 'Location', 'best');
+title(sprintf('MOON g=%.2f | Kp=%g Kd=%g Ki=%g h=%.1f mm | OS=%.1f%%  Ts=%.2fs  SSE=%.2f deg', ...
+      P.g, P.Kp, P.Kd, P.Ki, P.h*1e3, m1.overshoot_pct, m1.settling_s, m1.sse_deg));
+subplot(3,1,2); plot(t, wRpm, 'LineWidth', 1.2); grid on
+ylabel('wheel [rpm]');
+subplot(3,1,3); plot(t, logA, 'LineWidth', 1.0); grid on
+ylabel('accel cmd [rad/s^2]'); xlabel('t [s]');
+
+%% ---------------- 3D animation ----------------
+animateMoon(t, X, P, refFcn, false, 'hw3_roll_moon.mp4');
+
+%% ======================================================================
+%  local functions
+%% ======================================================================
+function dx = plant(x, aCmd, enabled, P)
+% state x = [theta; theta_dot; omega; psi]
+th = x(1);  thd = x(2);  w = x(3);
+if enabled
+    aLim = accelLimit(w, P);
+    a = min(max(aCmd, -aLim), aLim);
+else
+    a = 0;
+end
+wdot = a - P.bleed*w;
+if abs(w) >= P.wMax && sign(wdot) == sign(w)
+    wdot = 0;                              % speed clamp
+end
+thdd = (P.m*P.g*P.h*sin(th) - P.Iw*wdot) / P.Ip;
+dx = [thd; thdd; wdot; w];
+end
+
+function aLim = accelLimit(w, P)
+% stepper torque falls linearly from stall to zero at no-load speed,
+% then capped at the firmware A_MAX
+tau  = P.tauStall * max(0, 1 - abs(w)/P.wNoLoad);
+aLim = min(tau / P.Iw, P.aMax);
+end
+
+function m = stepMetrics(t, y, t0, t1, yFinal)
+k  = (t >= t0) & (t < t1);
+tt = t(k) - t0;  yy = y(k);
+y0   = yy(1);
+step = yFinal - y0;
+resp = (yy - y0)/step;
+m.overshoot_pct = max(0, max(resp) - 1) * 100;
+idx = find(abs(resp - 1) > 0.02, 1, 'last');
+if isempty(idx)
+    m.settling_s = 0;
+elseif idx == numel(tt)
+    m.settling_s = NaN;
+else
+    m.settling_s = tt(idx+1);
+end
+tail = tt >= 0.6*tt(end);
+m.sse_deg = abs(mean(yy(tail)) - yFinal);
+end
+
+function animateMoon(t, X, P, refFcn, doSave, fileName)
+% 3D lunar environment: cratered terrain with ridges receding to a horizon,
+% a depth-spread starfield shell, a shaded Earth with atmosphere halo,
+% lit rig, COM trail, angle arc, and a slow orbiting camera.
+rng(7);
+
+% ---- rig geometry (metres) ----
+s  = 0.06;      % half cube side (120 mm cube)
+rw = 0.045;     % wheel radius    PLACEHOLDER
+wt = 0.025;     % wheel thickness PLACEHOLDER
+C  = s*[-1 -1 -1; 1 -1 -1; 1 1 -1; -1 1 -1; -1 -1 1; 1 -1 1; 1 1 1; -1 1 1];
+Fc = [1 2 3 4; 5 6 7 8; 1 2 6 5; 2 3 7 6; 3 4 8 7; 4 1 5 8];
+nP = 64;  phi = (0:nP-1)'*2*pi/nP;
+W  = [-wt/2*ones(nP,1), rw*cos(phi), rw*sin(phi);
+       wt/2*ones(nP,1), rw*cos(phi), rw*sin(phi)];
+Fw = zeros(nP, 4);
+for i = 1:nP
+    j = mod(i, nP) + 1;
+    Fw(i,:) = [i, j, j+nP, i+nP];
+end
+Sbase = [wt/2+0.002, 0, 0; wt/2+0.002, rw, 0];
+
+% ---- figure and axes: black space ----
+fig = figure('Name', 'HW-3 roll-axis testbed (Moon g)', 'Color', 'k', ...
+             'Position', [80 80 1200 820]);
+ax  = axes(fig, 'Color', 'k'); hold(ax, 'on');
+L = 0.35;                                   % visible half-width [m]
+xlim(ax, [-L L]); ylim(ax, [-L L]); zlim(ax, [-0.22 0.42]);
+axis(ax, 'off'); daspect(ax, [1 1 1]);
+set(ax, 'Projection', 'perspective');
+
+% ---- lighting: low sun from the left, cool back-fill from the Earth side ----
+light(ax, 'Style', 'infinite', 'Position', [-1.0 0.6 0.8], 'Color', [1.00 0.96 0.88]);
+light(ax, 'Style', 'infinite', 'Position', [ 0.8 1.0 0.5], 'Color', [0.25 0.35 0.55]);
+lighting(ax, 'gouraud');
+
+% ---- terrain: craters over a rolling base, ridges rising toward +y ----
+[xg, yg] = meshgrid(linspace(-1.0, 1.0, 240), linspace(-1.0, 1.0, 240));
+zBase = -0.16 + 0.010*sin(7*xg + 1.3).*cos(5*yg) ...
+              + 0.006*sin(19*xg - 4*yg + 0.7) ...
+              + 0.003*sin(43*xg + 17*yg);
+zRidge = 0.20*max(0, yg - 0.10).^1.6 .* ...
+         (0.65 + 0.35*sin(11*xg + 2) + 0.20*cos(23*xg - 3*yg));
+zg = zBase + zRidge;
+
+nC = 110;                                   % craters
+for c = 1:nC
+    cx = -0.9 + 1.8*rand;   cy = -0.8 + 1.6*rand;
+    rc = 0.012 + 0.07*rand^2;               % a few big craters, many small
+    dp = (0.006 + 0.020*rand) * (rc/0.05)^0.6;
+    d  = sqrt((xg - cx).^2 + (yg - cy).^2);
+    bowl = exp(-(d.^2) / (2*rc^2));
+    rim  = exp(-((d - rc).^2) / (2*(0.22*rc)^2));
+    zg   = zg - dp*bowl + 0.45*dp*rim;
+end
+zg = zg + 0.0015*randn(size(zg));           % regolith grain
+
+surf(ax, xg, yg, zg, zg, 'EdgeColor', 'none', 'FaceLighting', 'gouraud', ...
+     'AmbientStrength', 0.30, 'DiffuseStrength', 0.85, 'SpecularStrength', 0.04);
+colormap(ax, gray(256));
+caxis(ax, [-0.22 0.18]);
+
+% ---- starfield: a shell of stars at different depths around the scene ----
+ns  = 700;
+u   = rand(ns,1);  v = rand(ns,1);
+th0 = 2*pi*u;      ph0 = acos(2*v - 1);
+Rs  = 0.55 + 0.9*rand(ns,1);                % depths from 0.55 to 1.45 m
+sxs = Rs.*sin(ph0).*cos(th0);
+sys = Rs.*sin(ph0).*sin(th0);
+szs = Rs.*cos(ph0);
+keep = abs(sxs) < L*1.2 & abs(sys) < L*1.2 & szs > -0.2 & szs < 0.6;
+sxs = sxs(keep);  sys = sys(keep);  szs = szs(keep);
+nk  = numel(sxs);
+sizes = 1 + 14*rand(nk,1).^4;               % a few bright, most faint
+tint  = 0.75 + 0.25*rand(nk,1);
+scatter3(ax, sxs, sys, szs, sizes, [tint, tint, min(1, tint + 0.1*rand(nk,1))], 'filled');
+
+% ---- Earth in the sky, with an atmosphere halo ----
+ce = [0.24, 0.30, 0.24];   re = 0.055;      % centre and radius [m]
+[xs, ys, zs] = sphere(40);
+surf(ax, re*xs + ce(1), re*ys + ce(2), re*zs + ce(3), ...
+     'FaceColor', [0.16 0.42 0.82], 'EdgeColor', 'none', ...
+     'FaceLighting', 'gouraud', 'SpecularStrength', 0.5, 'SpecularExponent', 15);
+surf(ax, 1.10*re*xs + ce(1), 1.10*re*ys + ce(2), 1.10*re*zs + ce(3), ...
+     'FaceColor', [0.45 0.70 1.00], 'EdgeColor', 'none', 'FaceAlpha', 0.12, ...
+     'FaceLighting', 'none');
+
+% ---- stand bearings at the axle ends ----
+boxPatch(ax, [ 0.128, 0, 0], [0.02 0.045 0.05], [0.42 0.44 0.48]);
+boxPatch(ax, [-0.128, 0, 0], [0.02 0.045 0.05], [0.42 0.44 0.48]);
+plot3(ax, [-0.12 0.12], [0 0], [0 0], 'Color', [0.80 0.82 0.88], 'LineWidth', 5);
+
+% ---- rolling body: cube + wheel ----
+hCube  = patch(ax, 'Faces', Fc, 'Vertices', C, 'FaceColor', [0.80 0.84 0.92], ...
+               'FaceAlpha', 0.88, 'EdgeColor', [0.20 0.26 0.38], ...
+               'FaceLighting', 'gouraud', 'SpecularStrength', 0.6);
+hWheel = patch(ax, 'Faces', Fw, 'Vertices', W, 'FaceColor', [1.00 0.55 0.15], ...
+               'EdgeColor', 'none', 'FaceLighting', 'gouraud', 'SpecularStrength', 0.9);
+hSpoke = plot3(ax, [0 0], [0 0], [0 0], 'Color', [0.10 0.10 0.12], 'LineWidth', 2.5);
+
+% ---- COM marker, halo, trail, angle arc ----
+hHalo  = plot3(ax, 0, 0, 0, 'o', 'MarkerSize', 22, 'MarkerFaceColor', [0.45 0.12 0.10], ...
+               'MarkerEdgeColor', 'none');
+hCOM   = plot3(ax, 0, 0, 0, 'o', 'MarkerSize', 8, 'MarkerFaceColor', [1 0.9 0.8], ...
+               'MarkerEdgeColor', [1 0.3 0.2]);
+nTrail = 90;  trailBuf = nan(nTrail, 3);
+hTrail = plot3(ax, nan, nan, nan, '-', 'Color', [0.35 0.95 1.00], 'LineWidth', 1.4);
+hArc   = plot3(ax, nan, nan, nan, '-', 'Color', [1 1 1], 'LineWidth', 1.2);
+
+% ---- target line and gravity arrow ----
+hTgt = plot3(ax, [0 0], [0 0], [0 0], '--', 'Color', [0.30 1.00 0.45], 'LineWidth', 1.6);
+quiver3(ax, 0.12, -0.12, 0.13, 0, 0, -0.09, 0, 'Color', [1 0.65 0.25], ...
+        'LineWidth', 2.2, 'MaxHeadSize', 0.7);
+text(ax, 0.12, -0.12, 0.155, 'g_{Moon} = 1.62 m/s^2', 'Color', [1 0.75 0.4], ...
+     'FontSize', 9, 'HorizontalAlignment', 'center');
+
+% ---- HUD ----
+hTxt = title(ax, '', 'Color', [0.92 0.92 0.92], 'FontSize', 11, 'FontName', 'Consolas');
+
+% ---- movie setup ----
+if doSave
+    vw = VideoWriter(fileName, 'MPEG-4');
+    vw.FrameRate = 30;
+    open(vw);
+end
+
+stride = max(1, round((1/30) / (t(2) - t(1))));
+for k = 1:stride:numel(t)
+    th = X(k,1);  psi = X(k,4);
+    R  = rotX(th);  Rw = rotX(psi);
+
+    % cube and wheel
+    set(hCube,  'Vertices', C*R');
+    set(hWheel, 'Vertices', W*Rw'*R');
+    V = Sbase*Rw'*R';
+    set(hSpoke, 'XData', V(:,1), 'YData', V(:,2), 'ZData', V(:,3));
+
+    % COM, halo and trail
+    c = (R*[0; 0; P.h])';
+    set(hCOM,  'XData', c(1), 'YData', c(2), 'ZData', c(3));
+    set(hHalo, 'XData', c(1), 'YData', c(2), 'ZData', c(3));
+    trailBuf = [trailBuf(2:end, :); c];
+    tr = trailBuf(~isnan(trailBuf(:,1)), :);
+    set(hTrail, 'XData', tr(:,1), 'YData', tr(:,2), 'ZData', tr(:,3));
+
+    % angle arc in the Y-Z plane at x = 0.095
+    a  = linspace(0, th, 40);
+    set(hArc, 'XData', 0.095*ones(1,40), 'YData', -0.09*sin(a), 'ZData', 0.09*cos(a));
+
+    % target direction
+    rr  = refFcn(t(k));
+    dir = [0, -sin(rr), cos(rr)] * 0.13;
+    set(hTgt, 'XData', [0 dir(1)], 'YData', [0 dir(2)], 'ZData', [0 dir(3)]);
+
+    % slow cinematic orbit (camera circles the rig)
+    phase = 2*pi*t(k)/t(end);
+    view(ax, 35 + 25*sin(phase), 16 + 6*sin(0.5*phase));
+
+    set(hTxt, 'String', sprintf('MOON  t = %5.2f s   angle = %6.2f deg   target = %5.1f deg   wheel = %6.0f rpm', ...
+        t(k), rad2deg(th), rad2deg(rr), X(k,3)*60/(2*pi)));
+
+    drawnow limitrate;
+    if doSave
+        writeVideo(vw, getframe(fig));
+    else
+        pause(0.01);
+    end
+end
+if doSave
+    close(vw);
+end
+end
+
+function h = boxPatch(ax, c, sz, col)
+% axis-aligned box centred at c with size sz = [dx dy dz]
+hs = sz/2;
+V  = [-1 -1 -1; 1 -1 -1; 1 1 -1; -1 1 -1; -1 -1 1; 1 -1 1; 1 1 1; -1 1 1];
+V  = V .* hs + c;
+F  = [1 2 3 4; 5 6 7 8; 1 2 6 5; 2 3 7 6; 3 4 8 7; 4 1 5 8];
+h  = patch(ax, 'Faces', F, 'Vertices', V, 'FaceColor', col, 'EdgeColor', 'none', ...
+           'FaceLighting', 'gouraud', 'SpecularStrength', 0.3);
+end
+
+function R = rotX(a)
+% rotation about the axle (x axis)
+c = cos(a);  s = sin(a);
+R = [1 0 0; 0 c -s; 0 s c];
+end
